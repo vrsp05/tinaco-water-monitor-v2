@@ -1,23 +1,25 @@
 /*
  * ============================================================================
- *  Tinaco Water Monitor — ESP32 Firmware
- *  Course:   MATH 215 (Multivariable Calculus) — Unit 5 Self-Directed Learning
- *  Hardware: ESP32 + HC-SR04 Ultrasonic Sensor + SunFounder 20x4 I2C LCD
+ *  Tinaco Water Monitor v2 — ESP32 Firmware
+ *  Course:   MATH 215 (Multivariable Calculus) — Unit 6 Self-Directed Learning
+ *  Hardware: ESP32 + HC-SR04 Ultrasonic Sensor + 20x4 I2C LCD + Low-Water LED
  *
  *  Summary:
  *    Measures live distance (d) from a top-mounted HC-SR04 down to the water
  *    surface of a straight-walled cylindrical tank, applies a 9-sample median
- *    filter to reject false wall echoes, and computes real-time tank metrics
- *    derived from cylindrical triple integrals:
- *      - Water depth:     h     = D_empty - d
- *      - Volume:          V(h)  = pi * R^2 * h               (cm^3 = mL)
- *      - Mass:            m(h)  = rho_0 * pi * R^2 * h       (g)
- *      - Rooftop Weight:  W(h)  = (m(h) / 1000) * g          (N)
- *      - Center of Mass:  z_bar = h / 2                      (cm)
+ *    filter, and computes real-time metrics (Unit 5 cylindrical triple
+ *    integrals + Unit 6 Fundamental Theorem of Line Integrals):
+ *      - Water depth:     h      = D_empty - d                    (cm)
+ *      - Volume:          V(h)   = pi * R^2 * h                   (mL)
+ *      - Mass:            m(h)   = rho_0 * pi * R^2 * h           (g)
+ *      - Rooftop Weight:  W(h)   = (m(h) / 1000) * g              (N)
+ *      - Center of Mass:  z_bar  = h / 2                          (cm)
+ *      - Pump Work:       W_pump = (m(h)/1000)*g*(H_roof+z_bar_m) (J)
+ *      - Low-Water LED:   ON when Fill% < 20.0%
  *
- *  Wiring Note:
- *    HC-SR04 ECHO outputs 5V logic. Always route ECHO through a 1 kOhm / 2 kOhm
- *    voltage divider (~3.33V) before connecting to ESP32 GPIO 27.
+ *  Wiring Notes:
+ *    - Route HC-SR04 ECHO (5V) through a 1 kOhm / 2 kOhm divider to GPIO 27.
+ *    - Wire Low-Water LED with a 220 Ohm series resistor on GPIO 25.
  * ============================================================================
  */
 
@@ -31,12 +33,15 @@ constexpr int TRIG_PIN = 26;  // Output: sends 10 us trigger pulse to HC-SR04
 constexpr int ECHO_PIN = 27;  // Input:  reads 3.3V-stepped echo pulse from voltage divider
 constexpr int I2C_SDA  = 21;  // Default ESP32 I2C data line for 20x4 LCD
 constexpr int I2C_SCL  = 22;  // Default ESP32 I2C clock line for 20x4 LCD
+constexpr int LOW_WATER_LED_PIN = 25; // Output: low-water LED (set to your wired GPIO; use 220 Ohm resistor)
 
 // -------------------- Calibration Constants --------------------
 // Update these 3 values after mounting the 3D-printed cap and running the pour test:
 constexpr float R_INNER_CM = 3.50f;   // Effective inner radius R of the cylindrical tank (cm)
 constexpr float D_EMPTY_CM = 11.1f;  // Sensor-to-bottom distance when tank is empty (cm)
 constexpr float D_FULL_CM  = 3.30f;   // Sensor-to-water distance at 100% straight-wall mark (cm)
+constexpr float H_ROOF_M = 3.00f;  // Simulated 1-story roof tinaco elevation (m)
+constexpr float LOW_WATER_PCT = 20.0f; // Trigger threshold (%) for low-water warning LED
 
 // Usable straight-wall height H (cm), used strictly to scale Fill % from 0% to 100%.
 // Derived automatically from the two measured sensor endpoints.
@@ -136,6 +141,16 @@ void printLcdRow(int row, const char* text) {
   lcd.print(buf);         // Print the exact 20-character string
 }
 
+// Unit 6: Gravitational potential energy / pump work via Fundamental Theorem of Line Integrals
+// W = f(B) - f(A) = m * g * (H_roof + z_bar_m) - 0
+float computePumpWorkJ(float massG, float zBarCm) {
+  float massKg = massG / 1000.0f;
+  float zBarM  = zBarCm / 100.0f;
+  float fA     = 0.0f;                                   // Intake at ground level (z = 0)
+  float fB     = massKg * GRAVITY * (H_ROOF_M + zBarM);    // Potential at roof + center of mass
+  return fB - fA;
+}
+
 // -------------------- System Initialization --------------------
 void setup() {
   // Start USB Serial at 115200 baud for live CSV telemetry and pour-test logging
@@ -146,6 +161,10 @@ void setup() {
   pinMode(ECHO_PIN, INPUT);
   digitalWrite(TRIG_PIN, LOW);
 
+  // Configure low-water LED and ensure it starts OFF
+  pinMode(LOW_WATER_LED_PIN, OUTPUT);
+  digitalWrite(LOW_WATER_LED_PIN, LOW);
+
   // Initialize I2C bus on explicit ESP32 SDA/SCL pins, then power up the 20x4 LCD
   Wire.begin(I2C_SDA, I2C_SCL);
   lcd.init();
@@ -153,12 +172,12 @@ void setup() {
 
   // Show brief startup banner confirming LCD power, contrast, and I2C communication
   printLcdRow(0, "Tinaco Water Monitor");
-  printLcdRow(1, "MATH 215 Unit 5 SDL");
+  printLcdRow(1, "MATH 215 Unit 6 SDL");
   printLcdRow(2, "Initializing...");
   printLcdRow(3, "");
 
   // Print CSV column headers once so Serial Monitor logs can be pasted straight into Google Sheets
-  Serial.println("d_sensor_cm,h_calc_cm,V_calc_mL,Fill_pct,Mass_g,Weight_N,z_bar_cm");
+  Serial.println("d_sensor_cm,h_calc_cm,V_calc_mL,Fill_pct,Mass_g,Weight_N,z_bar_cm,PumpWork_J,LowWater_LED");
 
   delay(1000);  // Hold splash screen for 1 second before starting live measurements
 }
@@ -175,6 +194,7 @@ void loop() {
   // -------------------- Sensor Fault Handler --------------------
   if (dCm < 0.0f) {
     timeoutCount++;  // Increment consecutive failure counter (proves ESP32 is not frozen)
+    digitalWrite(LOW_WATER_LED_PIN, LOW); // Clear LED alert on sensor timeout
     char line[21];   // Temporary buffer for building dynamic 20-char LCD rows
 
     // Row 0: High-visibility banner (exact 20 chars) so fault state stands out immediately
@@ -226,6 +246,13 @@ void loop() {
   // (By cylindrical symmetry, x_bar = 0 and y_bar = 0 along the central axis.)
   float zBarCm = hCm / 2.0f;
 
+  // Calculate the work done by the pump
+  float pumpWorkJ = computePumpWorkJ(massG, zBarCm);
+
+  // Turn warning LED ON when water level drops below 20%
+  bool isLowWater = (fillPct < LOW_WATER_PCT);
+  digitalWrite(LOW_WATER_LED_PIN, isLowWater ? HIGH : LOW);
+
   // -------------------- 3. Update 20x4 LCD Display --------------------
   // Fixed field widths (e.g., %4.1f, %6.1f) keep decimal points aligned so numbers
   // do not jump left and right across the screen as readings change.
@@ -245,15 +272,15 @@ void loop() {
   snprintf(line, sizeof(line), "M:%5.0fg   W:%5.2f N", massG, weightN);
   printLcdRow(2, line);
 
-  // Row 3: Vertical center-of-mass height z_bar (cm) [e.g., "z_bar:  6.20 cm     "]
-  snprintf(line, sizeof(line), "z_bar:%6.2f cm", zBarCm);
+  // Row 3: Center-of-mass height (cm) and pump work (J) [e.g., "z:3.90cm  Wp: 8.95J "]
+  snprintf(line, sizeof(line), "z:%4.2fcm  Wp:%5.2fJ", zBarCm, pumpWorkJ);
   printLcdRow(3, line);
 
   // -------------------- 4. Serial CSV Telemetry --------------------
   // Outputs one comma-separated row matching the setup() header:
-  // d_sensor_cm, h_calc_cm, V_calc_mL, Fill_pct, Mass_g, Weight_N, z_bar_cm
-  Serial.printf("%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.2f\n",
-                dCm, hCm, volMl, fillPct, massG, weightN, zBarCm);
+  // d_sensor_cm, h_calc_cm, V_calc_mL, Fill_pct, Mass_g, Weight_N, z_bar_cm, PumpWork_J, LowWater_LED
+  Serial.printf("%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.2f,%.2f,%d\n",
+                dCm, hCm, volMl, fillPct, massG, weightN, zBarCm, pumpWorkJ, isLowWater ? 1 : 0);
 
   // Sampling cadence: 9 pings * 40 ms (~360 ms) + 600 ms delay ~= 1 full update per second
   delay(600);
